@@ -393,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
         arg = lambda name, default="": (query.get(name) or [default])[0]
         try:
             if path == "/health":
-                body = {"ok": True}
+                body = {"ok": True, "open_files": open_files()}
                 if metasearch.available():
                     body["search"] = metasearch.health()
             elif path == "/search":
@@ -450,10 +450,38 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def raise_open_files(wanted=4096):
+    """Lift the soft limit on open files. SearXNG keeps a connection pool per engine and proxy, each holding a curl multi
+    handle (a wakeup pipe) and its sockets, so with a proxy pool the process needs a few hundred descriptors. macOS
+    services start with a soft limit of 256; past it, every engine and every new connection fails ("Invalid multi
+    handle", "unable to open database file", connection reset)."""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+    if soft != resource.RLIM_INFINITY and soft < target:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError) as error:
+            print(f"sharp-search-mcp: could not raise the open-file limit from {soft}: {error}", file=sys.stderr, flush=True)
+
+
+def open_files():
+    """Descriptors in use and the soft limit, for /health: [used, limit]."""
+    import resource
+
+    try:
+        used = len(os.listdir("/dev/fd")) - 1  # less the one listdir opened
+    except OSError:
+        used = None
+    return [used, resource.getrlimit(resource.RLIMIT_NOFILE)[0]]
+
+
 def main():
     options = set(sys.argv[1:])
     if not options <= {"--http", "--no-fallbacks"}:
         sys.exit(__doc__.strip())
+    raise_open_files()
     fetch.FALLBACKS = "--no-fallbacks" not in options
     # Docker stops containers with SIGTERM, which PID 1 ignores without a handler.
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
