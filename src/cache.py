@@ -28,7 +28,7 @@ def get(url):
     with _lock:
         try:
             row = _connect().execute("select at, ok, page from pages where url = ?", (url,)).fetchone()
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             return None
     if not row:
         return None
@@ -47,5 +47,5 @@ def put(url, page, ok=True):
             if os.urandom(1)[0] < 2:
                 db.execute("delete from pages where at < ?", (time.time() - 7 * 86400,))
                 db.commit()
-        except sqlite3.Error:
-            pass
+        except (sqlite3.Error, OSError):
+            pass  # A cache that can't be written (a read-only home in a container) must never fail the read.

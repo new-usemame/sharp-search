@@ -112,6 +112,16 @@ class SearchWithPages(unittest.TestCase):
         self.assertIn("[From the page:]", text)
 
 
+class CacheFailsSoft(unittest.TestCase):
+    def test_unwritable_cache_never_fails_a_read(self):
+        import cache
+
+        with mock.patch.object(cache, "_db", None), mock.patch.dict(os.environ, {"SHARP_CACHE_DIR": "/proc/none/x"}), \
+                mock.patch.object(cache.settings, "get", lambda key: "/dev/null/cache" if key == "cache_dir" else 0):
+            self.assertIsNone(cache.get("https://a.example/"))
+            cache.put("https://a.example/", {"text": "x"})
+
+
 class Focus(unittest.TestCase):
     def test_no_match_stays_within_budget(self):
         page = "Unrelated words here.\n\n" * 2000

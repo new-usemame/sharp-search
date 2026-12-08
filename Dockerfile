@@ -19,5 +19,7 @@ USER root
 RUN (/usr/local/searxng/.venv/bin/python -m pip --version || /usr/local/searxng/.venv/bin/python -m ensurepip) >/dev/null 2>&1 \
  && /usr/local/searxng/.venv/bin/python -m pip install --no-cache-dir pypdfium2
 COPY src/*.py /app/
+# Inside the container the HTTP transport listens on every interface; publish it on the host's loopback only.
+ENV SHARP_HTTP_HOST=0.0.0.0 SHARP_CACHE_DIR=/tmp/sharp-search
 USER searxng
 ENTRYPOINT ["/usr/local/searxng/.venv/bin/python", "/app/server.py"]
