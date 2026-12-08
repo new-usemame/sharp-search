@@ -45,6 +45,12 @@ Settings live in `~/.config/sharp-search/config.toml` (or `$SHARP_CONFIG`); each
 The keys and what each does are in [src/settings.py](src/settings.py): `proxies` or `proxy_command`, `engines`,
 `lightpanda`, `browser_command`, `search_read`, `cache_ttl`, `host_interval`, `http_port`.
 
+The HTTP server has no login: anyone who can reach its port can search and read pages through it. Natively it listens
+on 127.0.0.1 only. The image listens on every interface inside the container (a published port can't reach the
+container's own loopback), so publish it on your machine's loopback only:
+`docker run -d --rm -p 127.0.0.1:8080:8080 ghcr.io/belluxx/sharp-search-mcp --http`, then use
+`http://127.0.0.1:8080/mcp`. A plain `-p 8080:8080` would open it to your whole network.
+
 ## Comparison
 
 <picture>
