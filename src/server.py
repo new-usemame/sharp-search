@@ -41,6 +41,8 @@ KEPT_PAGES = 16
 # Concurrent tool calls. SearXNG idles at about 140 MB, and a fetch uses up to 75 MB.
 WORK = threading.BoundedSemaphore(4)
 MAX_BODY = 1 << 20
+# Concurrent HTTP connections; more are closed at once. Tool calls also wait on WORK.
+MAX_CLIENTS = 128
 
 # Search with pages read (settings.search_read pages by default): how much of each page to keep, how long to wait.
 READ_CHARACTERS = 1500
@@ -362,21 +364,42 @@ def serve_stdio(out):
 
 
 class Server(ThreadingHTTPServer):
-    """Exits when descriptors run near the limit, so a supervisor (launchd, Docker's restart policy) starts a fresh
-    process: a process out of descriptors stays up but fails every search and resets every connection."""
+    """At most MAX_CLIENTS connections at once (more are closed at once), and an exit when the server's own descriptors
+    run near the limit, so a supervisor (launchd, Docker's restart policy) starts a fresh process: a process out of
+    descriptors stays up but fails every search and resets every connection. Client connections don't count toward
+    that exit, so a peer holding connections open can't trigger it; they are capped and time out when idle instead."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.active = 0
+        self.active_lock = threading.Lock()
 
     def verify_request(self, request, client_address):
+        with self.active_lock:
+            if self.active >= MAX_CLIENTS:
+                return False
+            self.active += 1
+            clients = self.active
         used, limit = open_files()
-        if used is not None and limit > 0 and used > 0.9 * limit:
-            print(f"sharp-search-mcp: {used} of {limit} file descriptors in use; exiting to be restarted", file=sys.stderr, flush=True)
+        if used is not None and limit > 0 and used - clients > 0.9 * limit:
+            print(f"sharp-search-mcp: {used - clients} of {limit} file descriptors held by the server; exiting to be restarted", file=sys.stderr, flush=True)
             os._exit(1)
         return True
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.active_lock:
+                self.active -= 1
 
 
 class Handler(BaseHTTPRequestHandler):
     """Streamable HTTP without streaming or sessions: each POST gets one JSON response."""
 
     protocol_version = "HTTP/1.1"
+    # Idle keep-alive connections close after this long, so open connections can't pile up.
+    timeout = 60
 
     def do_POST(self):
         if not self.allowed():
