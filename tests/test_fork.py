@@ -123,5 +123,33 @@ class Focus(unittest.TestCase):
         self.assertIn("ends well", passages.select("Intro text.\n\n## Conclusions\nIt ends well.", "conclusion"))
 
 
+class Boundaries(unittest.TestCase):
+    def test_private_address_never_reaches_a_route(self):
+        called = []
+        routes = {name: (lambda *a, name=name, **k: called.append(name)) for name in ("render", "browser", "archive", "direct")}
+        with mock.patch.multiple(read, **routes):
+            for url in ("http://127.0.0.1:8080/", "http://10.1.2.3/admin", "file:///etc/passwd", "-o http://x/"):
+                with self.assertRaises(read.Failed, msg=url):
+                    read.read(url, fresh=True)
+        self.assertEqual(called, [], "no route, including the browser, sees a refused address")
+
+    def test_proxy_never_resolves_a_plain_http_name(self):
+        session = fetch.session_for(proxy="http://user:pass@proxy.invalid:1")
+        with self.assertRaisesRegex(fetch.Unreadable, "plain http"):
+            fetch.pin(session, "http://1.1.1.1/")
+        fetch.pin(session, "https://1.1.1.1/")
+        self.assertIn(fetch.CurlOpt.CONNECT_TO, session.curl_options, "https through a proxy goes to the checked IP")
+
+    def test_foreign_host_header_is_refused(self):
+        answers = []
+        handler = server.Handler.__new__(server.Handler)
+        handler.send = lambda status, *rest: answers.append(status)
+        handler.path = "/read?url=x"
+        for host, wanted in (("127.0.0.1:8080", True), ("localhost:8080", True), ("rebound.example:8080", False), ("", False)):
+            handler.headers = {"host": host}
+            self.assertEqual(bool(handler.allowed("/read")), wanted, host)
+        self.assertEqual(answers, [403, 403])
+
+
 if __name__ == "__main__":
     unittest.main()

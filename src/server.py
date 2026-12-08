@@ -411,7 +411,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, json.dumps(body, ensure_ascii=False).encode())
 
     def allowed(self, path="/mcp"):
-        """Rejects other origins, so that websites can't reach the server through a browser."""
+        """Rejects other origins, so that websites can't reach the server through a browser. The Host header must name
+        this machine too: a page that rebinds its own domain to 127.0.0.1 sends no Origin on a GET."""
+        host = urllib.parse.urlsplit("//" + (self.headers.get("host") or "")).hostname
+        if host not in ("localhost", "127.0.0.1", "::1", settings.get("http_host")) or host in ("0.0.0.0", "::"):
+            self.send(403)
+            return False
         origin = urllib.parse.urlsplit(self.headers.get("origin") or "http://localhost").hostname
         # Clients may add a query string to the URL, such as OpenCode's ?codemode=false.
         if self.path.partition("?")[0] != path:

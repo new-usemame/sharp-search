@@ -191,6 +191,12 @@ def browser(url):
 
 def read(url, fresh=False, deadline_seconds=90, use_browser=True):
     """The page at `url` as {"url", "title", "text", "via", "tried"}; raises Failed with what each route met."""
+    # Every route gets a URL already checked to be http(s) on a public address: fetch.py checks each request it makes,
+    # but the render and browser routes load the page in programs of their own.
+    try:
+        fetch.checked(url)
+    except fetch.Unreadable as error:
+        raise Failed(str(error))
     if not fresh:
         hit = cache.get(url)
         if hit:

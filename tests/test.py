@@ -127,7 +127,8 @@ class Chunks(unittest.TestCase):
             return {"url": address, "title": "One", "text": "a" * 40010}
 
         server.pages.clear()
-        with mock.patch.object(fetch, "fetch", load):
+        # The fork's read() checks the address before any route; these names don't resolve offline.
+        with mock.patch.object(fetch, "fetch", load), mock.patch.object(fetch, "checked", lambda address: None):
             first = text(call("fetch", {"url": " https://one.example/ "}))
             rest = text(call("fetch", {"url": "https://one.example/", "offset": 40000}))
             past = text(call("fetch", {"url": "https://one.example/", "offset": 50000}))

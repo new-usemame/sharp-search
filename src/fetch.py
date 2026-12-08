@@ -232,8 +232,8 @@ def public(ip):
     return ip.is_global and not ip.is_multicast
 
 
-def pin(session, address):
-    """Pin the session's next request to a checked IP, so that curl never does its own DNS lookup."""
+def checked(address):
+    """(parts, port, ip) for an http(s) URL whose host resolves to a public address; raises Unreadable otherwise."""
     try:
         parts = urlsplit(address)
         port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -249,10 +249,17 @@ def pin(session, address):
     ip = min((info[4][0] for info in found), key=lambda ip: ":" in ip)
     if not public(ip):
         raise Unreadable(f"{parts.hostname} is not a public address")
-    if getattr(session, "sharp_proxied", False):
-        # The proxy connects on its own; the check above still keeps private addresses out.
-        session.curl_options = {}
-        return
+    return parts, port, ip
+
+
+def pin(session, address):
+    """Pin the session's next request to a checked IP, so that curl never does its own DNS lookup."""
+    parts, port, ip = checked(address)
+    if getattr(session, "sharp_proxied", False) and parts.scheme != "https":
+        # A proxy resolves names on its own and could reach a private address the check above refused. For https,
+        # curl sends the pinned IP in its CONNECT request; plain http can't be pinned (proxies refuse CONNECT to port
+        # 80 and rewrite a Host header to match an IP in the request line), so it goes direct only.
+        raise Unreadable("could not load the page: plain http:// isn't sent through a proxy")
     # curl_cffi doesn't build the curl_slist that CONNECT_TO takes.
     pinned = lib.curl_slist_append(ffi.NULL, f"::{f'[{ip}]' if ':' in ip else ip}:{port}".encode())
     session.curl_options = {CurlOpt.CONNECT_TO: ffi.gc(pinned, lib.curl_slist_free_all)}
