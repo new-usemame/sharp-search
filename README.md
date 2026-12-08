@@ -8,6 +8,43 @@ A minimal, fast and light MCP server that:
 - Passes bot checks
 - Needs no browser and no API keys
 
+## This fork
+
+Upstream's two tools, made to answer more of what agents ask in fewer tokens. Everything below is optional: with no
+settings, the fork behaves as upstream does.
+
+- **search reads the top pages.** Each result carries the passages of its page that match the query (or `find`),
+  read in parallel and cut to about 1,500 characters a page, so the answer is usually in the search result. On 45
+  real research questions, the passages held 0.76 of the answer facts against 0.55 for snippets alone, at a median
+  2.8 s. `read: 0` gives upstream's snippets.
+- **fetch climbs a ladder** and stops at the first rung that returns the page's text: a cache; a site's own clean
+  source (GitHub, Stack Exchange, Hacker News, X, Apple docs, Discourse, Reddit's archive, PubMed, YouTube, Shopify);
+  Safari's, then Chrome's and Firefox's fingerprint; two proxy exits; [Lightpanda](https://github.com/lightpanda-io/browser)
+  for pages built by scripts; the Wayback Machine's copy, labelled with its date; and a real browser through a command
+  you provide. PDFs are read with pypdfium2. Each page says which rung read it. `find` returns passages, not the page.
+- **Search engines through a proxy pool.** With `proxies` set, each engine request leaves from an exit that engine
+  hasn't been refused from lately; a refusal benches that engine-and-exit pair, not the engine, and a failed engine is
+  asked once more from another exit.
+- **Polite by default.** One request at a time per host, a second apart, and repeat reads come from the cache.
+- **Native, no Docker.** SearXNG runs inside the server process as a library (about 85 MB).
+- **`sharp` command** for scripts: `sharp search "query" [--read 3] [--find "..."]`, `sharp read URL [--find "..."]`.
+  It uses a running HTTP server when there is one, otherwise works in-process.
+
+Native install (macOS or Linux, Python 3.11+):
+
+```sh
+V=~/.local/share/sharp-search
+python3 -m venv $V/venv
+git clone https://github.com/searxng/searxng $V/searxng && git -C $V/searxng checkout a7163d091   # the image's SearXNG
+$V/venv/bin/pip install -r $V/searxng/requirements.txt curl_cffi lxml pypdfium2
+echo $V/searxng > "$($V/venv/bin/python -c 'import site; print(site.getsitepackages()[0])')/searxng.pth"
+$V/venv/bin/python src/server.py --http      # or without --http for stdio
+```
+
+Settings live in `~/.config/sharp-search/config.toml` (or `$SHARP_CONFIG`); each key can also be set as `SHARP_<KEY>`.
+The keys and what each does are in [src/settings.py](src/settings.py): `proxies` or `proxy_command`, `engines`,
+`lightpanda`, `browser_command`, `search_read`, `cache_ttl`, `host_interval`, `http_port`.
+
 ## Comparison
 
 <picture>

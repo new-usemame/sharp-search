@@ -1,0 +1,6 @@
+src/challenge
+__pycache__/
+*.pyc
+.venv/
+challenge/node_modules/
+node_modules/

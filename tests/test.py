@@ -11,8 +11,16 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-import fetch
-import server
+import os
+import tempfile
+
+# The fork's settings: no config file, a throwaway page cache that never answers, no archive fallback.
+os.environ.update(SHARP_CONFIG=os.devnull, SHARP_CACHE_DIR=tempfile.mkdtemp(), SHARP_CACHE_TTL="0", SHARP_FAIL_TTL="0",
+                  SHARP_ARCHIVE="0", SHARP_SEARCH_READ="0")
+
+import fetch  # noqa: E402
+import metasearch  # noqa: E402
+import server  # noqa: E402
 
 
 def call(name, arguments):
@@ -92,7 +100,8 @@ class Search(unittest.TestCase):
             asked.append(address)
             return io.BytesIO(b"{}")
 
-        with mock.patch.object(server, "start_engine"), mock.patch.object(server.searxng_opener, "open", urlopen):
+        with mock.patch.object(server, "start_engine"), mock.patch.object(server.searxng_opener, "open", urlopen), \
+                mock.patch.object(metasearch, "available", lambda: False):
             server.searxng("c++ & rust?")
         self.assertEqual(asked, ["http://127.0.0.1:8888/search?q=c%2B%2B+%26+rust%3F&format=json"])
 
@@ -111,7 +120,7 @@ class Chunks(unittest.TestCase):
     def test_chunks(self):
         loads = []
 
-        def load(address):
+        def load(address, **options):
             loads.append(address)
             if address != "https://one.example/":
                 raise fetch.Unreadable("could not load the page")
@@ -127,8 +136,9 @@ class Chunks(unittest.TestCase):
         self.assertTrue(first.startswith("# One\nhttps://one.example/\n\naaa"), first[:40])
         self.assertTrue(first.endswith("[Characters 0-40000 of 40010. Use offset=40000 to continue]"), first[-80:])
         self.assertEqual((rest, past, again), ("a" * 10, "(offset is past the end of the page)", first))
-        self.assertEqual((text(refused), refused["isError"]), ("could not load the page", True))
-        self.assertEqual(loads, ["https://one.example/", "https://one.example/", "https://other.example/"], "later chunks come from the cache")
+        self.assertEqual((text(refused), refused["isError"]), ("direct: could not load the page", True))
+        # The fork serves a repeated read from its page cache too, not only later chunks.
+        self.assertEqual(loads, ["https://one.example/", "https://other.example/"], "later reads come from the cache")
 
 
 class Markdown(unittest.TestCase):

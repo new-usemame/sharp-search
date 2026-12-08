@@ -23,6 +23,8 @@ from curl_cffi import CurlOpt, requests
 from curl_cffi._wrapper import ffi, lib
 
 MAX_BYTES = 2 << 20
+# PDFs (datasheets, papers, filings) are often several MB.
+MAX_PDF_BYTES = 32 << 20
 MAX_REDIRECTS = 5
 # Seconds for a whole fetch, not for each request.
 TIMEOUT = 30
@@ -56,7 +58,11 @@ STREAMED = re.compile(r'\$(RC|RS)\("([^"]+)","([^"]+)"\)')
 
 
 class Unreadable(Exception):
-    """An error message for the agent, when a page can't be read."""
+    """An error message for the agent, when a page can't be read. `status` is the HTTP status, when there was one."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def inline(text):
@@ -243,6 +249,10 @@ def pin(session, address):
     ip = min((info[4][0] for info in found), key=lambda ip: ":" in ip)
     if not public(ip):
         raise Unreadable(f"{parts.hostname} is not a public address")
+    if getattr(session, "sharp_proxied", False):
+        # The proxy connects on its own; the check above still keeps private addresses out.
+        session.curl_options = {}
+        return
     # curl_cffi doesn't build the curl_slist that CONNECT_TO takes.
     pinned = lib.curl_slist_append(ffi.NULL, f"::{f'[{ip}]' if ':' in ip else ip}:{port}".encode())
     session.curl_options = {CurlOpt.CONNECT_TO: ffi.gc(pinned, lib.curl_slist_free_all)}
@@ -272,15 +282,20 @@ def load(session, deadline, method, address, data=None, headers=None):
     try:
         check_blocked(response.status_code)
         if response.status_code >= 400:
-            raise Unreadable(f"could not load the page: HTTP {response.status_code}")
+            raise Unreadable(f"could not load the page: HTTP {response.status_code}", response.status_code)
         kind = response.headers.get("content-type", "text/html").split(";")[0].strip().lower()
-        if not (kind.startswith("text/") or kind.endswith(("json", "xml", "javascript"))):
+        if kind in ("application/octet-stream", "binary/octet-stream") and urlsplit(address).path.lower().endswith(".pdf"):
+            kind = "application/pdf"
+        if not (kind.startswith("text/") or kind.endswith(("json", "xml", "javascript")) or kind == "application/pdf"):
             raise Unreadable(f"not a text page: {kind}")
-        body = b""
+        limit = MAX_PDF_BYTES if kind == "application/pdf" else MAX_BYTES
+        chunks, size = [], 0
         for chunk in response.iter_content():
-            body += chunk
-            if len(body) >= MAX_BYTES:
+            chunks.append(chunk)
+            size += len(chunk)
+            if size >= limit:
                 break
+        body = b"".join(chunks)
         check_blocked(response.status_code, body)
     except Unreadable:
         raise
@@ -289,6 +304,28 @@ def load(session, deadline, method, address, data=None, headers=None):
     finally:
         response.close()
     return address, kind, charset_of(response, body), body
+
+
+def pdf_text(body):
+    """The title and text of a PDF, page by page. Needs pypdfium2."""
+    try:
+        import pypdfium2
+    except ImportError:
+        raise Unreadable("the page is a PDF, and reading PDFs needs the pypdfium2 package")
+    try:
+        document = pypdfium2.PdfDocument(body)
+    except Exception as error:
+        raise Unreadable(f"could not read the PDF: {error}")
+    try:
+        title = inline((document.get_metadata_dict() or {}).get("Title") or "").strip()
+        pages = []
+        for number in range(len(document)):
+            page = document[number]
+            text = page.get_textpage().get_text_range().replace("\r\n", "\n").replace("\r", "\n")
+            pages.append(f"[Page {number + 1}]\n" + re.sub(r"[ \t]+\n", "\n", text).strip())
+        return title, "\n\n".join(pages).strip()
+    finally:
+        document.close()
 
 
 def run_scripts(address, html):
@@ -324,6 +361,9 @@ def fetch_in(session, address, deadline):
     shown = None
     for sent_on in range(ROUNDS + 1):
         url, kind, charset, body = load(session, deadline, *request)
+        if kind == "application/pdf":
+            title, text = pdf_text(body)
+            return {"url": shown or url, "title": title, "text": text}, False
         if kind not in ("text/html", "application/xhtml+xml") or not body.strip():
             return {"url": shown or url, "title": "", "text": body.decode(charset or "utf-8", errors="replace")}, False
         title, text = page_text(body, url, charset)
@@ -362,25 +402,38 @@ class Blocked(Unreadable):
 
 def check_blocked(status, body=b""):
     if FALLBACKS and status in REFUSALS:
-        raise Blocked(f"could not load the page: HTTP {status}")
+        raise Blocked(f"could not load the page: HTTP {status}", status)
     if FALLBACKS and any(mark in body for mark in BOT_CHECKS):
-        raise Blocked("could not load the page: blocked by a bot check")
+        raise Blocked("could not load the page: blocked by a bot check", status)
 
 
-def fetch(address):
-    """Fetch `address` as {"url", "title", "text"}. Raises Unreadable on failure."""
-    deadline = time.monotonic() + TIMEOUT
+def session_for(impersonate=None, headers=None, proxy=None):
+    """A curl_cffi session, optionally sent through an HTTP(S) proxy."""
+    session = requests.Session(impersonate=impersonate, headers=headers, proxy=proxy) if proxy else \
+        requests.Session(impersonate=impersonate, headers=headers)
+    session.sharp_proxied = bool(proxy)
+    return session
+
+
+def fetch(address, impersonate="safari", proxy=None, timeout=None):
+    """Fetch `address` as {"url", "title", "text"}. Raises Unreadable on failure.
+
+    impersonate: the browser whose TLS and HTTP/2 fingerprint curl_cffi sends (safari by default).
+    proxy: an http(s) proxy URL to send every request through, or None to connect directly.
+    timeout: seconds for the whole fetch (TIMEOUT when None)."""
+    deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
     page = refusal = None
     try:
-        with requests.Session(impersonate="safari") as session:
+        with session_for(impersonate=impersonate, proxy=proxy) as session:
             page, sparse = fetch_in(session, address, deadline)
         if not (FALLBACKS and sparse):
             return page
+        page["sparse"] = True
     except Blocked as error:
         refusal = error
     for agent in AGENTS:
         try:
-            with requests.Session(headers={"user-agent": agent}) as session:
+            with session_for(headers={"user-agent": agent}, proxy=proxy) as session:
                 other, _ = fetch_in(session, address, deadline)
         except Unreadable:
             continue

@@ -1,6 +1,9 @@
-"""MCP server with two tools: search, backed by SearXNG on loopback, and fetch, backed by fetch.py.
+"""MCP server with two tools: search, backed by SearXNG (in this process when installed natively, see metasearch.py,
+or on loopback in the container), and fetch, backed by the fetch ladder in read.py.
 
-Serves MCP over stdio (newline-delimited JSON-RPC), or with --http over Streamable HTTP at :8080/mcp.
+Serves MCP over stdio (newline-delimited JSON-RPC), or with --http over Streamable HTTP at /mcp on settings.http_host and
+settings.http_port (127.0.0.1:8080 unless configured). The HTTP server also answers plain GET /read?url=&find= and
+GET /search?q=&limit= with JSON, for scripts and the `sharp` command.
 With --no-fallbacks, a blocked page isn't fetched again with other user agents: see Fallbacks in fetch.py.
 Usage: server.py [--http] [--no-fallbacks]
 """
@@ -22,6 +25,10 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import fetch
+import metasearch
+import passages
+import read
+import settings
 
 SEARXNG = "/usr/local/searxng"
 SEARXNG_PORT = 8888
@@ -35,15 +42,22 @@ KEPT_PAGES = 16
 WORK = threading.BoundedSemaphore(4)
 MAX_BODY = 1 << 20
 
+# Search with pages read (settings.search_read pages by default): how much of each page to keep, how long to wait.
+READ_CHARACTERS = 1500
+READ_WAIT = 8.0
+READERS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="read")
+
 TOOLS = [
     {
         "name": "search",
-        "description": "Search the web. Returns the title, URL and snippet of each result. Use fetch to read a page.",
+        "description": "Search the web. Returns the title, URL and snippet of each result, and for the top results the passages of the page itself that match the query (or `find`), which usually hold the answer without a fetch. Set read to 0 for snippets only (faster).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
                 "limit": {"type": "number", "description": f"Maximum number of results (default {DEFAULT_LIMIT}, at most {MAX_LIMIT})"},
+                "read": {"type": "number", "description": "How many of the top results to read for passages (default 3, at most 5; 0 for snippets only)"},
+                "find": {"type": "string", "description": "What you want to know, in a few words or a question, to pick the passages by (default: the query)"},
             },
             "required": ["query"],
         },
@@ -51,11 +65,12 @@ TOOLS = [
     },
     {
         "name": "fetch",
-        "description": "Fetch a web page as Markdown. Reads pages that other fetch tools often can't, such as Reddit and sites behind bot checks. Long pages are split into chunks; to continue, pass the offset given at the end of the previous chunk.",
+        "description": "Fetch a web page or PDF as Markdown. Reads pages that other fetch tools often can't: sites behind bot checks, JavaScript apps, forums, Stack Overflow, GitHub issues and releases, X posts, Reddit. When the live page can't be read it may return an archived copy, labelled with its date. Pass find to get only the passages about what you're looking for, which costs far fewer tokens than the whole page. Long pages are split into chunks; to continue, pass the offset given at the end of the previous chunk.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "http or https URL"},
+                "find": {"type": "string", "description": "What you're looking for on the page, in a few words or a question. Returns the most relevant passages (about 4,000 characters) instead of the whole page"},
                 "offset": {"type": "number", "description": "Character offset to start from (default 0)"},
             },
             "required": ["url"],
@@ -94,6 +109,13 @@ searxng_opener = urllib.request.build_opener(NoRedirects)
 
 
 def searxng(query):
+    if metasearch.available():
+        if query.lstrip().startswith("!!"):
+            raise ToolError('"!!" shortcuts are not supported. Remove "!!" from the query')
+        try:
+            return metasearch.search(query)
+        except Exception as error:
+            raise ToolError(f"the search engine failed: {error}") from None
     start_engine()
     address = f"http://127.0.0.1:{SEARXNG_PORT}/search?" + urllib.parse.urlencode({"q": query, "format": "json"})
     # SearXNG takes a few seconds to start listening.
@@ -120,9 +142,40 @@ def clean(text):
     return line[:MAX_SNIPPET] + "…" if len(line) > MAX_SNIPPET else line
 
 
-def search_text(body, limit):
+def search_answer(query, limit, pages=0, find=""):
+    """SearXNG's answer for `query`, its results cut to `limit`; with `pages`, the top results also carry `passages`:
+    the parts of the page itself about `find` (or the query), read in parallel. Pages not read within READ_WAIT seconds
+    keep their snippet and go on loading into the cache for the next caller."""
+    body = searxng(query)
     try:
         answer = json.loads(body)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
+        raise ToolError("the search engine returned an invalid response")
+    answer["results"] = [item for item in answer["results"] if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]][:limit]
+    chosen = answer["results"][:max(0, pages)]
+    if chosen:
+        wanted = find or query
+        jobs = [(item, READERS.submit(read.read, item["url"], deadline_seconds=30, use_browser=False)) for item in chosen]
+        deadline = time.monotonic() + READ_WAIT
+        for item, job in jobs:
+            try:
+                page = job.result(timeout=max(0.05, deadline - time.monotonic()))
+            except Exception:
+                continue
+            found = passages.select(page.get("text") or "", wanted, budget=READ_CHARACTERS)
+            if found:
+                item["passages"] = found
+                item["via"] = page.get("via")
+                if page.get("archived"):
+                    item["archived"] = page["archived"]
+    return answer
+
+
+def search_text(body, limit):
+    try:
+        answer = json.loads(body) if isinstance(body, (bytes, str)) else body
     except ValueError:
         answer = None
     if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
@@ -138,11 +191,27 @@ def search_text(body, limit):
     results = [item for item in answer["results"] if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]]
     for rank, item in enumerate(results[:limit], 1):
         title, snippet = clean(item.get("title")), clean(item.get("content"))
-        blocks.append("\n".join([f"{rank}. {title or item['url']}", f"   {item['url']}"] + ([f"   {snippet}"] if snippet else [])))
+        lines = [f"{rank}. {title or item['url']}", f"   {item['url']}"]
+        if item.get("passages"):
+            copy = f", the archive's copy from {item['archived']}" if item.get("archived") else ""
+            lines.append(f"   [From the page{copy}:]\n" + item["passages"])
+        elif snippet:
+            lines.append(f"   {snippet}")
+        blocks.append("\n".join(lines))
     if blocks:
         return "\n\n".join(blocks)
     silent = [": ".join(map(str, pair)) for pair in answer.get("unresponsive_engines") or [] if isinstance(pair, list) and pair]
     return f"No results found. Engines that failed: {'; '.join(silent)}" if silent else "No results found"
+
+
+def results_json(answer):
+    """A search answer as the plain JSON the HTTP API and the `sharp` command give."""
+    keys = ("passages", "via", "archived")
+    return {"results": [dict({"title": r.get("title"), "url": r.get("url"), "snippet": r.get("content") or "",
+                              "engines": r.get("engines"), "published": r.get("publishedDate")},
+                             **{key: r[key] for key in keys if r.get(key)})
+                        for r in answer.get("results", [])],
+            "unresponsive_engines": answer.get("unresponsive_engines")}
 
 
 # MARK: Pages
@@ -151,22 +220,48 @@ pages = OrderedDict()
 pages_lock = threading.Lock()
 
 
-def page_part(address, offset):
+FIND_CHARACTERS = 4000
+
+
+def get_page(address, fresh=False):
     with pages_lock:
-        page = pages.get(address) if offset > 0 else None
+        page = None if fresh else pages.get(address)
     if page is None:
-        page = fetch.fetch(address)
+        page = read.read(address, fresh=fresh)
         with pages_lock:
             pages[address] = page
             pages.move_to_end(address)
             while len(pages) > KEPT_PAGES:
                 pages.popitem(last=False)
+    return page
+
+
+def note(page):
+    """A line on where the text came from, when the agent should know: a copy rather than the live page, or a short page."""
+    via = page.get("via") or ""
+    if via.startswith("archive"):
+        return f"[This is the Internet Archive's copy from {page.get('archived')}: the live page refused to load. It may be out of date.]"
+    if via.startswith("best effort"):
+        return "[Only part of the page could be read; it may need a real browser.]"
+    return ""
+
+
+def page_part(address, offset, find=""):
+    page = get_page(address)
     text = page["text"]
+    head = (f"# {page['title']}\n" if page.get("title") else "") + f"{page['url']}\n"
+    if note(page):
+        head += note(page) + "\n"
+    if find:
+        chosen = passages.select(text, find, budget=FIND_CHARACTERS)
+        if chosen:
+            return head + f"[Passages about \"{find}\" from a {len(text):,}-character page. Fetch without find for all of it.]\n\n" + chosen
+        head += f"[Nothing on the page matched \"{find}\"; here is its start. Try other words, or fetch without find.]\n"
     start = min(max(0, offset), len(text))
-    end = min(len(text), start + PAGE_CHARACTERS)
+    end = min(len(text), start + (FIND_CHARACTERS if find else PAGE_CHARACTERS))
     part = text[start:end] or ("(offset is past the end of the page)" if start > 0 else "(the page has no text)")
     if start == 0:
-        part = (f"# {page['title']}\n" if page["title"] else "") + f"{page['url']}\n\n{part}"
+        part = head + "\n" + part
     if end < len(text):
         part += f"\n\n[Characters {start}-{end} of {len(text)}. Use offset={end} to continue]"
     return part
@@ -184,10 +279,16 @@ def call_tool(name, arguments):
         query = arguments.get("query").strip() if isinstance(arguments.get("query"), str) else ""
         if not query:
             raise ToolError("The query is empty")
-        return search_text(searxng(query), max(1, min(number(arguments.get("limit"), DEFAULT_LIMIT), MAX_LIMIT)))
+        limit = max(1, min(number(arguments.get("limit"), DEFAULT_LIMIT), MAX_LIMIT))
+        pages = max(0, min(number(arguments.get("read"), settings.get("search_read")), 5))
+        find = arguments.get("find").strip() if isinstance(arguments.get("find"), str) else ""
+        if not pages:
+            return search_text(searxng(query), limit)
+        return search_text(search_answer(query, limit, pages, find), limit)
     if name == "fetch":
         address = arguments.get("url").strip() if isinstance(arguments.get("url"), str) else ""
-        return page_part(address, number(arguments.get("offset"), 0))
+        find = arguments.get("find").strip() if isinstance(arguments.get("find"), str) else ""
+        return page_part(address, number(arguments.get("offset"), 0), find)
     raise ToolError(f"Unknown tool: {name}")
 
 
@@ -211,7 +312,7 @@ def answer(message):
             with WORK:
                 result = {"content": [{"type": "text", "text": call_tool(params.get("name"), arguments)}]}
         except Exception as error:
-            if not isinstance(error, (ToolError, fetch.Unreadable)):
+            if not isinstance(error, (ToolError, fetch.Unreadable, read.Failed)):
                 traceback.print_exc()
             result = {"content": [{"type": "text", "text": str(error) or repr(error)}], "isError": True}
     else:
@@ -273,16 +374,47 @@ class Handler(BaseHTTPRequestHandler):
         self.send(400 if message.get("id") is None else 200, json.dumps(message).encode())
 
     def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if path in ("/read", "/search", "/health"):
+            if self.allowed(path):
+                self.rest(path, urllib.parse.parse_qs(query))
+        elif self.allowed():
+            self.send(405)
+
+    def do_DELETE(self):
         if self.allowed():
             self.send(405)
 
-    do_DELETE = do_GET
+    def rest(self, path, query):
+        arg = lambda name, default="": (query.get(name) or [default])[0]
+        try:
+            if path == "/health":
+                body = {"ok": True}
+            elif path == "/search":
+                limit = max(1, min(int(arg("limit", DEFAULT_LIMIT) or DEFAULT_LIMIT), MAX_LIMIT))
+                pages = max(0, min(int(arg("read", settings.get("search_read"))), 5))
+                with WORK:
+                    answer = search_answer(arg("q").strip() or "-", limit, pages, arg("find").strip())
+                body = results_json(answer)
+            else:
+                with WORK:
+                    page = get_page(arg("url").strip(), fresh=arg("fresh") == "1")
+                text, find = page.get("text") or "", arg("find").strip()
+                body = {key: page.get(key) for key in ("url", "title", "via", "archived", "tried")}
+                body["chars"] = len(text)
+                body["text"] = passages.focus(text, find, int(arg("budget", FIND_CHARACTERS) or FIND_CHARACTERS)) if find else text
+        except (ToolError, fetch.Unreadable) as error:
+            body = {"error": str(error)}
+        except Exception as error:
+            traceback.print_exc()
+            body = {"error": repr(error)}
+        self.send(200, json.dumps(body, ensure_ascii=False).encode())
 
-    def allowed(self):
+    def allowed(self, path="/mcp"):
         """Rejects other origins, so that websites can't reach the server through a browser."""
         origin = urllib.parse.urlsplit(self.headers.get("origin") or "http://localhost").hostname
         # Clients may add a query string to the URL, such as OpenCode's ?codemode=false.
-        if self.path.partition("?")[0] != "/mcp":
+        if self.path.partition("?")[0] != path:
             self.send(404)
         elif origin not in ("localhost", "127.0.0.1", "::1"):
             self.send(403)
@@ -315,12 +447,15 @@ def main():
     # Docker stops containers with SIGTERM, which PID 1 ignores without a handler.
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     if "--http" in options:
-        start_engine()
-        print(f"sharp-search-mcp: listening on http://0.0.0.0:{HTTP_PORT}/mcp", file=sys.stderr, flush=True)
-        ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever()
+        if not metasearch.available():
+            start_engine()
+        host, port = settings.get("http_host"), settings.get("http_port")
+        print(f"sharp-search-mcp: listening on http://{host}:{port}/mcp", file=sys.stderr, flush=True)
+        ThreadingHTTPServer((host, port), Handler).serve_forever()
     else:
         out = protocol_output()
-        start_engine()
+        if not metasearch.available():
+            start_engine()
         serve_stdio(out)
 
 

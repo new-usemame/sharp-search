@@ -8,7 +8,7 @@ build:
 
 # Offline tests, inside the image with networking disabled.
 test: build
-	docker run --rm --network none -v "$(CURDIR)/tests/test.py:/app/test.py:ro" -w /app --entrypoint $(PYTHON) $(IMAGE) -m unittest -v test
+	docker run --rm --network none -v "$(CURDIR)/tests/test.py:/app/test.py:ro" -v "$(CURDIR)/tests/test_fork.py:/app/test_fork.py:ro" -w /app --entrypoint $(PYTHON) $(IMAGE) -m unittest -v test test_fork
 
 # End-to-end tests of both transports against the live web.
 check: build

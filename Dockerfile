@@ -14,6 +14,10 @@ FROM searxng/searxng:2026.11.23-a7163d091
 LABEL io.modelcontextprotocol.server.name="io.github.Belluxx/sharp-search"
 COPY --from=challenge /build/challenge /app/challenge
 COPY --chown=searxng:searxng searxng/settings.yml /etc/searxng/settings.yml
-COPY src/server.py src/fetch.py /app/
+# pypdfium2 reads PDFs; the image's venv may come without pip.
+USER root
+RUN (/usr/local/searxng/.venv/bin/python -m pip --version || /usr/local/searxng/.venv/bin/python -m ensurepip) >/dev/null 2>&1 \
+ && /usr/local/searxng/.venv/bin/python -m pip install --no-cache-dir pypdfium2
+COPY src/*.py /app/
 USER searxng
 ENTRYPOINT ["/usr/local/searxng/.venv/bin/python", "/app/server.py"]
