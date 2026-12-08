@@ -12,6 +12,7 @@ import json
 import os
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -43,6 +44,9 @@ WORK = threading.BoundedSemaphore(4)
 MAX_BODY = 1 << 20
 # Concurrent HTTP connections; more are closed at once. Tool calls also wait on WORK.
 MAX_CLIENTS = 128
+# Seconds a client has to send a whole request (line, headers, body), counted from when the server starts waiting for
+# it, idle keep-alive time included. A client that trickles bytes can't hold a connection longer than this.
+REQUEST_SECONDS = 20
 
 # Search with pages read (settings.search_read pages by default): how much of each page to keep, how long to wait.
 READ_CHARACTERS = 1500
@@ -398,8 +402,24 @@ class Handler(BaseHTTPRequestHandler):
     """Streamable HTTP without streaming or sessions: each POST gets one JSON response."""
 
     protocol_version = "HTTP/1.1"
-    # Idle keep-alive connections close after this long, so open connections can't pile up.
-    timeout = 60
+    # A single read that stalls this long closes the connection; REQUEST_SECONDS bounds the whole request.
+    timeout = REQUEST_SECONDS
+
+    def handle_one_request(self):
+        # Cut the connection if the request isn't all in by the deadline; the handler stops the timer once it has it.
+        self.deadline = threading.Timer(REQUEST_SECONDS, self.cut)
+        self.deadline.daemon = True
+        self.deadline.start()
+        try:
+            super().handle_one_request()
+        finally:
+            self.deadline.cancel()
+
+    def cut(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def do_POST(self):
         if not self.allowed():
@@ -407,12 +427,15 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length") or 0)
         if not 0 < length <= MAX_BODY:
             return self.send(400)
-        message = answer_line(self.rfile.read(length))
+        body = self.rfile.read(length)
+        self.deadline.cancel()
+        message = answer_line(body)
         if message is None:
             return self.send(202)
         self.send(400 if message.get("id") is None else 200, json.dumps(message).encode())
 
     def do_GET(self):
+        self.deadline.cancel()
         path, _, query = self.path.partition("?")
         if path in ("/read", "/search", "/health"):
             if self.allowed(path):
