@@ -361,6 +361,18 @@ def serve_stdio(out):
                 pool.submit(reply, line)
 
 
+class Server(ThreadingHTTPServer):
+    """Exits when descriptors run near the limit, so a supervisor (launchd, Docker's restart policy) starts a fresh
+    process: a process out of descriptors stays up but fails every search and resets every connection."""
+
+    def verify_request(self, request, client_address):
+        used, limit = open_files()
+        if used is not None and limit > 0 and used > 0.9 * limit:
+            print(f"sharp-search-mcp: {used} of {limit} file descriptors in use; exiting to be restarted", file=sys.stderr, flush=True)
+            os._exit(1)
+        return True
+
+
 class Handler(BaseHTTPRequestHandler):
     """Streamable HTTP without streaming or sessions: each POST gets one JSON response."""
 
@@ -490,7 +502,7 @@ def main():
             start_engine()
         host, port = settings.get("http_host"), settings.get("http_port")
         print(f"sharp-search-mcp: listening on http://{host}:{port}/mcp", file=sys.stderr, flush=True)
-        ThreadingHTTPServer((host, port), Handler).serve_forever()
+        Server((host, port), Handler).serve_forever()
     else:
         out = protocol_output()
         if not metasearch.available():
