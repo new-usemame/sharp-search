@@ -390,6 +390,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/health":
                 body = {"ok": True}
+                if metasearch.available():
+                    body["search"] = metasearch.health()
             elif path == "/search":
                 limit = max(1, min(int(arg("limit", DEFAULT_LIMIT) or DEFAULT_LIMIT), MAX_LIMIT))
                 pages = max(0, min(int(arg("read", settings.get("search_read"))), 5))

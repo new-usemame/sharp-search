@@ -123,6 +123,18 @@ def _merge(first, second):
     return first
 
 
+def health():
+    """What the in-process search is using, for /health: engines, how many exits, and which are benched or resting.
+    Empty until the first search starts SearXNG. Exits appear as host:port only."""
+    if not _state["ready"]:
+        return {}
+    exits = _state.get("exits")
+    out = {"engines": _state["engines"], "exits": len(exits.exits) if exits else 0}
+    if exits:
+        out.update(exits.report())
+    return out
+
+
 def available():
     try:
         import searx  # noqa: F401
