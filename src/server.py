@@ -165,6 +165,10 @@ def search_answer(query, limit, pages=0, find=""):
             except Exception:
                 continue
             found = passages.select(page.get("text") or "", wanted, budget=READ_CHARACTERS)
+            # Engines sometimes give no title or a placeholder ("Link to reddit.com"); the page knows its own.
+            title = (item.get("title") or "").strip()
+            if page.get("title") and (not title or title.lower().startswith("link to ")):
+                item["title"] = page["title"]
             if found:
                 item["passages"] = found
                 item["via"] = page.get("via")
